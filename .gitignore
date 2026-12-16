@@ -1,0 +1,27 @@
+# 构建产物与第三方二进制（ffmpeg 约 105MB，不入库）
+build/
+third_party/
+*.exe
+*.dll
+*.lib
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.idb
+
+# 运行时数据与日志
+Recordings/
+config.ini
+*.log
+*.old
+*.mp4
+*.gif
+*.wav
+*.pcm
+*.tmp
+
+# Visual Studio / 编辑器
+.vs/
+*.user
+*.suo
