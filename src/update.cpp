@@ -148,10 +148,101 @@ static std::wstring JsonString(const std::wstring& json, const wchar_t* key) {
     return out;
 }
 
+static std::wstring TrimW(std::wstring s) {
+    size_t a = s.find_first_not_of(L" \t\r\n");
+    if (a == std::wstring::npos) return L"";
+    size_t b = s.find_last_not_of(L" \t\r\n");
+    return s.substr(a, b - a + 1);
+}
+
+// 去掉代理地址里的协议前缀和结尾斜杠
+static std::wstring StripProxyScheme(std::wstring p) {
+    p = TrimW(p);
+    if (p.rfind(L"http://", 0) == 0) p = p.substr(7);
+    else if (p.rfind(L"https://", 0) == 0) p = p.substr(8);
+    while (!p.empty() && (p.back() == L'/' || p.back() == L';')) p.pop_back();
+    return p;
+}
+
+// 从 "http=h:p;https=h:p" 或单个 "h:p" 中取指定协议的代理
+static std::wstring PickProxy(const std::wstring& list, const wchar_t* scheme) {
+    std::wstring first;
+    size_t start = 0;
+    while (start <= list.size()) {
+        size_t semi = list.find(L';', start);
+        std::wstring seg = TrimW(list.substr(
+            start, semi == std::wstring::npos ? std::wstring::npos : semi - start));
+        if (!seg.empty()) {
+            if (first.empty()) first = seg;
+            size_t eq = seg.find(L'=');
+            if (eq != std::wstring::npos) {
+                std::wstring key = TrimW(seg.substr(0, eq));
+                if (_wcsicmp(key.c_str(), scheme) == 0)
+                    return StripProxyScheme(seg.substr(eq + 1));
+            } else {
+                return StripProxyScheme(seg); // 无协议前缀，直接可用
+            }
+        }
+        if (semi == std::wstring::npos) break;
+        start = semi + 1;
+    }
+    return first.empty() ? L"" : StripProxyScheme(first);
+}
+
+// 解析访问 url 应使用的代理：环境变量 -> IE 静态代理 -> PAC/自动检测
+static std::wstring ResolveProxy(const std::wstring& url) {
+    wchar_t buf[1024] = {0};
+    DWORD n = GetEnvironmentVariableW(L"HTTPS_PROXY", buf, 1024);
+    if (n > 0 && n < 1024) return StripProxyScheme(buf);
+    n = GetEnvironmentVariableW(L"HTTP_PROXY", buf, 1024);
+    if (n > 0 && n < 1024) return StripProxyScheme(buf);
+
+    std::wstring scheme = (url.rfind(L"https://", 0) == 0) ? L"https" : L"http";
+
+    WINHTTP_CURRENT_USER_IE_PROXY_CONFIG ie{};
+    if (WinHttpGetIEProxyConfigForCurrentUser(&ie)) {
+        std::wstring result;
+        if (ie.lpszProxy) {
+            result = PickProxy(ie.lpszProxy, scheme.c_str());
+        } else if (ie.lpszAutoConfigUrl || ie.fAutoDetect) {
+            HINTERNET hs = WinHttpOpen(L"ScreenRecorder-Updater/1.0",
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
+                WINHTTP_NO_PROXY_BYPASS, 0);
+            if (hs) {
+                WINHTTP_AUTOPROXY_OPTIONS ao{};
+                WINHTTP_PROXY_INFO pi{};
+                if (ie.lpszAutoConfigUrl) {
+                    ao.dwFlags = WINHTTP_AUTOPROXY_CONFIG_URL;
+                    ao.lpszAutoConfigUrl = ie.lpszAutoConfigUrl;
+                } else {
+                    ao.dwFlags = WINHTTP_AUTOPROXY_AUTO_DETECT;
+                    ao.dwAutoDetectFlags =
+                        WINHTTP_AUTO_DETECT_TYPE_DHCP | WINHTTP_AUTO_DETECT_TYPE_DNS_A;
+                }
+                ao.fAutoLogonIfChallenged = TRUE;
+                if (WinHttpGetProxyForUrl(hs, url.c_str(), &ao, &pi)) {
+                    if (pi.lpszProxy) result = PickProxy(pi.lpszProxy, scheme.c_str());
+                    if (pi.lpszProxy) GlobalFree(pi.lpszProxy);
+                    if (pi.lpszProxyBypass) GlobalFree(pi.lpszProxyBypass);
+                }
+                WinHttpCloseHandle(hs);
+            }
+        }
+        if (ie.lpszProxy) GlobalFree(ie.lpszProxy);
+        if (ie.lpszProxyBypass) GlobalFree(ie.lpszProxyBypass);
+        if (ie.lpszAutoConfigUrl) GlobalFree(ie.lpszAutoConfigUrl);
+        return result;
+    }
+    return L"";
+}
+
 static bool HttpGet(const std::wstring& url, std::string& body) {
+    std::wstring proxy = ResolveProxy(url);
+    DWORD access = proxy.empty() ? WINHTTP_ACCESS_TYPE_DEFAULT_PROXY
+                                 : WINHTTP_ACCESS_TYPE_NAMED_PROXY;
+    LPCWSTR proxyName = proxy.empty() ? WINHTTP_NO_PROXY_NAME : proxy.c_str();
     HINTERNET hs = WinHttpOpen(L"ScreenRecorder-Updater/1.0",
-        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
-        WINHTTP_NO_PROXY_BYPASS, 0);
+        access, proxyName, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hs) return false;
     WinHttpSetTimeouts(hs, 10000, 10000, 10000, 15000);
 

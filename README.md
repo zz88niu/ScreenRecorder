@@ -52,7 +52,7 @@ build.bat
 
 ```cpp
 #define APP_VERSION_W L"1.0.0"                 // 每次发版递增（点分数字）
-#define UPDATE_GITHUB_OWNER "你的GitHub用户名"
+#define UPDATE_GITHUB_OWNER "zz88niu"
 #define UPDATE_GITHUB_REPO  "ScreenRecorder"
 #define UPDATE_ASSET_NAME   "ScreenRecorder.exe"
 #define UPDATE_ALLOW_OFFLINE_CONTINUE 1        // 1=断网可“继续使用旧版”；0=只能重试或退出
