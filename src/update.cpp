@@ -25,6 +25,7 @@ namespace update {
 #define WM_APP_UPD_CHECK   (WM_APP + 5) // wParam=1成功/0失败；lParam=UpdateInfo* 或 std::wstring*
 #define WM_APP_UPD_PROGRESS (WM_APP + 6) // wParam=百分比；lParam=new std::wstring(阶段)
 #define WM_APP_UPD_DL      (WM_APP + 7) // wParam=1成功/0失败；lParam=new std::wstring(路径或错误)
+#define WM_APP_UPD_STATUS  (WM_APP + 8) // lParam=new std::wstring(状态文本)
 
 // ---------------- 工具 ----------------
 static std::wstring Utf8ToWide(const std::string& s) {
@@ -236,6 +237,63 @@ static std::wstring ResolveProxy(const std::wstring& url) {
     return L"";
 }
 
+// 按分隔符切分并去除空白
+static std::vector<std::wstring> SplitAny(const std::wstring& s, const wchar_t* delims) {
+    std::vector<std::wstring> out;
+    size_t start = 0;
+    while (start <= s.size()) {
+        size_t p = s.find_first_of(delims, start);
+        std::wstring tok = TrimW(s.substr(
+            start, p == std::wstring::npos ? std::wstring::npos : p - start));
+        if (!tok.empty()) out.push_back(tok);
+        if (p == std::wstring::npos) break;
+        start = p + 1;
+    }
+    return out;
+}
+
+// 镜像前缀统一补成以 / 结尾，便于直接拼接原始 URL
+static std::wstring NormalizePrefix(std::wstring p) {
+    p = TrimW(p);
+    if (!p.empty() && p.back() != L'/') p.push_back(L'/');
+    return p;
+}
+
+static bool IsGitHubReleaseUrl(const std::wstring& u) {
+    return u.rfind(L"https://github.com/", 0) == 0 ||
+           u.rfind(L"http://github.com/", 0) == 0 ||
+           u.find(L"github.com/") != std::wstring::npos;
+}
+
+// 构造候选地址：原始地址优先（系统代理已在 HttpGet 内处理），其后依次尝试镜像。
+// 内置镜像只对 GitHub 官方地址自动套用；自定义地址（如 SCREENREC_UPDATE_URL 指向
+// 本地/私有服务器）仅在显式设置 SCREENREC_MIRRORS 时才套镜像，避免误代理。
+static std::vector<std::wstring> BuildCandidates(const std::wstring& base) {
+    std::vector<std::wstring> out;
+    auto add = [&](const std::wstring& u) {
+        if (u.empty()) return;
+        for (const auto& x : out)
+            if (_wcsicmp(x.c_str(), u.c_str()) == 0) return;
+        out.push_back(u);
+    };
+    add(base);
+
+    std::vector<std::wstring> mirrors;
+    wchar_t env[2048] = {0};
+    DWORD n = GetEnvironmentVariableW(L"SCREENREC_MIRRORS", env, 2048);
+    if (n > 0 && n < 2048) {
+        mirrors = SplitAny(env, L";,");
+    } else if (IsGitHubReleaseUrl(base)) {
+        mirrors = SplitAny(Utf8ToWide(UPDATE_MIRROR_LIST), L";,");
+    }
+
+    for (auto m : mirrors) {
+        m = NormalizePrefix(m);
+        if (!m.empty()) add(m + base);
+    }
+    return out;
+}
+
 static bool HttpGet(const std::wstring& url, std::string& body) {
     std::wstring proxy = ResolveProxy(url);
     DWORD access = proxy.empty() ? WINHTTP_ACCESS_TYPE_DEFAULT_PROXY
@@ -374,6 +432,20 @@ struct UpdateInfo {
     std::wstring sha256;
     std::wstring url; // 可选：安装包直链；为空则用 GitHub Releases 固定资产名拼接
 };
+
+// 解析清单；缺少 version 或内容不是合法 JSON 时返回 nullptr（调用方据此切换镜像）
+static UpdateInfo* ParseUpdateInfo(const std::wstring& json) {
+    auto* info = new UpdateInfo;
+    info->version = JsonString(json, L"version");
+    info->notes = JsonString(json, L"notes");
+    info->sha256 = JsonString(json, L"sha256");
+    info->url = JsonString(json, L"url");
+    if (info->version.empty()) {
+        delete info;
+        return nullptr;
+    }
+    return info;
+}
 
 struct Dlg {
     HINSTANCE inst = nullptr;
@@ -738,6 +810,16 @@ static LRESULT CALLBACK UpdDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 
+    case WM_APP_UPD_STATUS: {
+        if (!d) return 0;
+        auto* s = (std::wstring*)lp;
+        if (s) {
+            SetStatus(d, s->c_str(), RGB(180, 180, 180));
+            delete s;
+        }
+        return 0;
+    }
+
     case WM_APP_UPD_DL: {
         if (!d) return 0;
         if (wp == 1) {
@@ -852,36 +934,42 @@ static void StartCheck(Dlg* d) {
 
     std::thread([hwnd, url]() {
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        std::string body;
-        bool ok = HttpGet(url, body);
-        if (!ok || body.empty()) {
-            auto* e = new std::wstring(
-                L"无法连接 GitHub 更新服务器（可能是网络问题或仓库尚未发布）。");
-            if (IsWindow(hwnd))
-                PostMessageW(hwnd, WM_APP_UPD_CHECK, 0, (LPARAM)e);
-            else
-                delete e;
-            CoUninitialize();
-            return;
+
+        std::vector<std::wstring> candidates = BuildCandidates(url);
+        UpdateInfo* info = nullptr;
+        bool httpSucceeded = false; // 至少有一个源返回了 HTTP 200 且有内容
+        for (size_t i = 0; i < candidates.size() && !info; ++i) {
+            if (IsWindow(hwnd)) {
+                auto* st = new std::wstring(
+                    L"正在检查更新（源 " + std::to_wstring(i + 1) + L"/" +
+                    std::to_wstring(candidates.size()) + L"）…");
+                PostMessageW(hwnd, WM_APP_UPD_STATUS, 0, (LPARAM)st);
+            }
+
+            std::string body;
+            if (HttpGet(candidates[i], body) && !body.empty()) {
+                httpSucceeded = true;
+                info = ParseUpdateInfo(Utf8ToWide(body));
+            }
         }
-        std::wstring json = Utf8ToWide(body);
-        auto* info = new UpdateInfo;
-        info->version = JsonString(json, L"version");
-        info->notes = JsonString(json, L"notes");
-        info->sha256 = JsonString(json, L"sha256");
-        info->url = JsonString(json, L"url");
-        if (info->version.empty()) {
-            delete info;
-            auto* e = new std::wstring(L"更新信息解析失败（latest.json 缺少 version）。");
-            if (IsWindow(hwnd))
-                PostMessageW(hwnd, WM_APP_UPD_CHECK, 0, (LPARAM)e);
-            else
-                delete e;
-        } else {
+
+        if (info) {
             if (IsWindow(hwnd))
                 PostMessageW(hwnd, WM_APP_UPD_CHECK, 1, (LPARAM)info);
             else
                 delete info;
+        } else {
+            std::wstring msg;
+            if (httpSucceeded)
+                msg = L"更新服务器返回的内容无法识别（可能是镜像缓存了错误页面），请稍后重试。";
+            else
+                msg = L"无法连接更新服务器（已尝试直连和镜像源）。请检查网络；"
+                      L"也可设置环境变量 SCREENREC_MIRRORS 指定可用镜像。";
+            auto* e = new std::wstring(msg);
+            if (IsWindow(hwnd))
+                PostMessageW(hwnd, WM_APP_UPD_CHECK, 0, (LPARAM)e);
+            else
+                delete e;
         }
         CoUninitialize();
     }).detach();
@@ -903,42 +991,62 @@ static void StartDownload(Dlg* d) {
     std::thread([hwnd, url, sha]() {
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
+        std::vector<std::wstring> candidates = BuildCandidates(url);
+
         wchar_t tmp[MAX_PATH] = {0};
         GetTempPathW(MAX_PATH, tmp);
         std::wstring out = std::wstring(tmp) +
             L"ScreenRecorder_update_" +
             std::to_wstring(GetTickCount64()) + L".exe";
 
-        DownloadCallback* cb = new DownloadCallback(hwnd);
-        HRESULT hr = URLDownloadToFileW(nullptr, url.c_str(), out.c_str(), 0, cb);
-        cb->Release();
+        bool ok = false;
+        std::wstring lastErr = L"未知错误";
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            if (IsWindow(hwnd)) {
+                auto* st = new std::wstring(
+                    L"正在下载更新（源 " + std::to_wstring(i + 1) + L"/" +
+                    std::to_wstring(candidates.size()) + L"）…");
+                PostMessageW(hwnd, WM_APP_UPD_STATUS, 0, (LPARAM)st);
+            }
 
-        if (FAILED(hr)) {
-            auto* e = new std::wstring(
-                L"下载失败（错误码 " + std::to_wstring((unsigned long)hr) +
-                L"）。请检查网络后重试。");
+            DeleteFileW(out.c_str()); // 清掉上一个源的残留，避免误判
+
+            DownloadCallback* cb = new DownloadCallback(hwnd);
+            HRESULT hr = URLDownloadToFileW(nullptr, candidates[i].c_str(),
+                                            out.c_str(), 0, cb);
+            cb->Release();
+
+            if (FAILED(hr)) {
+                lastErr = L"下载失败（错误码 " +
+                          std::to_wstring((unsigned long)hr) + L"）";
+                continue;
+            }
+
+            if (!sha.empty()) {
+                std::wstring actual = Sha256File(out);
+                if (actual.empty() ||
+                    _wcsicmp(actual.c_str(), sha.c_str()) != 0) {
+                    // 镜像可能返回 HTML 错误页/缓存了旧包：删除并尝试下一个源
+                    lastErr = L"安装包校验失败（SHA256 不一致，可能是镜像返回了错误页面）";
+                    DeleteFileW(out.c_str());
+                    continue;
+                }
+            }
+
+            ok = true;
+            break;
+        }
+
+        if (!ok) {
+            std::wstring msg =
+                L"所有下载源均失败（" + lastErr + L"）。请检查网络后重试。";
+            auto* e = new std::wstring(msg);
             if (IsWindow(hwnd))
                 PostMessageW(hwnd, WM_APP_UPD_DL, 0, (LPARAM)e);
             else
                 delete e;
             CoUninitialize();
             return;
-        }
-
-        if (!sha.empty()) {
-            std::wstring actual = Sha256File(out);
-            if (actual.empty() ||
-                _wcsicmp(actual.c_str(), sha.c_str()) != 0) {
-                DeleteFileW(out.c_str());
-                auto* e = new std::wstring(
-                    L"安装包校验失败（SHA256 不一致），已删除下载文件，请重试。");
-                if (IsWindow(hwnd))
-                    PostMessageW(hwnd, WM_APP_UPD_DL, 0, (LPARAM)e);
-                else
-                    delete e;
-                CoUninitialize();
-                return;
-            }
         }
 
         auto* path = new std::wstring(out);

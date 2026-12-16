@@ -14,8 +14,8 @@
 
 // ================= 版本与自动更新配置 =================
 // 发版时修改 APP_VERSION（点分数字），并把 UPDATE_GITHUB_OWNER/REPO 改成你的仓库。
-#define APP_VERSION_W L"1.0.0"
-#define APP_VERSION_A "1.0.0"
+#define APP_VERSION_W L"1.1.0"
+#define APP_VERSION_A "1.1.0"
 
 // GitHub Releases 仓库（公开仓库，无需 token）。
 // 每次发布需上传：ScreenRecorder.exe、latest.json（见 release.ps1）。
@@ -24,6 +24,11 @@
 #define UPDATE_ASSET_NAME   "ScreenRecorder.exe"
 // 网络检查失败时是否允许“继续使用旧版”。true=允许（断网不锁死）；false=失败也只能退出/重试。
 #define UPDATE_ALLOW_OFFLINE_CONTINUE 1
+
+// GitHub 清单/安装包的镜像前缀，按顺序尝试，拼在原始 URL 前面（如
+// https://ghproxy.net/https://github.com/...）。留空 "" 表示只用直连。
+// 公共镜像由第三方维护、可能失效；也可用环境变量 SCREENREC_MIRRORS（分号或逗号分隔）覆盖。
+#define UPDATE_MIRROR_LIST "https://ghproxy.net/;https://gh-proxy.com/;https://ghfast.top/"
 
 // 全局配置（config.ini 持久化，放在 EXE 同级目录）
 struct AppConfig {

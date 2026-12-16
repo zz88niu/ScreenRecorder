@@ -1,4 +1,4 @@
-# 电脑录屏工具 v1.0.0
+# 电脑录屏工具 v1.1.0
 
 仿 ShareX 的轻量 Windows 区域录屏工具，纯 Win32 C++ 开发，无控制台窗口、暗色界面。
 支持**区域框选 / 全屏录制**，并可同时录制**系统声音（WASAPI loopback）+ 麦克风**，
@@ -20,7 +20,8 @@
 - 所有设置（设备、区域、目录、参数、热键开关）自动保存到 EXE 同级 `config.ini`
 - 首次缺少 ffmpeg 时可在界面内自动下载，也可手动指定 `ffmpeg.exe`
 - 启动时自动检查 GitHub Releases：发现新版本为**强制更新**（只能「立即更新」或「退出程序」，
-  无跳过/稍后），下载后校验 SHA256、自动替换 EXE 并重启；网络失败可重试，或在允许时离线继续
+  无跳过/稍后），下载后校验 SHA256、自动替换 EXE 并重启；清单与安装包均按「直连 → 镜像」
+  顺序自动回退，镜像返回错误页或哈希不符会自动切换下一个源；网络失败可重试，或在允许时离线继续
 
 ## 运行
 
@@ -56,6 +57,8 @@ build.bat
 #define UPDATE_GITHUB_REPO  "ScreenRecorder"
 #define UPDATE_ASSET_NAME   "ScreenRecorder.exe"
 #define UPDATE_ALLOW_OFFLINE_CONTINUE 1        // 1=断网可“继续使用旧版”；0=只能重试或退出
+#define UPDATE_MIRROR_LIST "https://ghproxy.net/;https://gh-proxy.com/;https://ghfast.top/"
+                                               // 镜像前缀，分号分隔；留空 "" 表示只用直连
 ```
 
 ### 2. latest.json 格式
@@ -88,7 +91,10 @@ build.bat
 `latest.json`。客户端下次启动即会检测到新版本并强制更新。
 
 > - `ffmpeg.exe`（约 105MB）不随更新包分发，自动更新只替换 `ScreenRecorder.exe`。
-> - 测试或自建镜像时，可用环境变量 `SCREENREC_UPDATE_URL` 覆盖更新清单地址。
+> - 测试或自建更新源时，可用环境变量 `SCREENREC_UPDATE_URL` 覆盖更新清单地址。
+> - 可用环境变量 `SCREENREC_MIRRORS`（分号或逗号分隔）覆盖内置镜像列表；对非 github.com 的
+>   自定义清单地址默认不套公共镜像，只有显式设置该变量时才追加。
+> - 公共镜像由第三方维护、可能失效；客户端会自动跳过连接失败、返回错误页或 SHA256 不符的源。
 > - 替换原理：隐藏批处理把运行中的旧 EXE 改名为 `.old`、移入新 EXE、启动新版，
 >   再删除 `.old` 与批处理自身；因此更新过程无需管理员权限（安装在 Program Files 等
 >   受保护目录时除外，那种情况建议装到用户目录）。
@@ -102,7 +108,7 @@ build.bat
 | `src\audio.cpp` | WASAPI 设备枚举、loopback/麦克风采集、线性重采样、双路混音 |
 | `src\recorder.cpp` | 启动 ffmpeg（gdigrab 区域采集 + 命名管道接收混音 PCM）、优雅停止 |
 | `src\gif_export.cpp` | GIF 导出：调色板生成/应用两步转换、stderr 进度解析、取消与临时调色板清理 |
-| `src\update.cpp` | GitHub Releases 检查（WinHTTP 跟随重定向）、极简 JSON 解析、版本比较、SHA256 校验、下载进度、隐藏批处理替换重启 |
+| `src\update.cpp` | GitHub Releases 检查（WinHTTP 跟随重定向、系统/PAC 代理识别）、多镜像自动回退、极简 JSON 解析、版本比较、SHA256 校验、下载进度、隐藏批处理替换重启 |
 | `src\config.cpp` | config.ini 持久化 |
 | `src\common.h` | 公共类型、路径/时间/日志工具 |
 
